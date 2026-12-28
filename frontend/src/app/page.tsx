@@ -1,26 +1,34 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Navbar from '@/components/Navbar';
 import Sidebar from '@/components/Sidebar';
 import ChatArea from '@/components/ChatArea';
 import FileUploadModal from '@/components/FileUploadModal';
 import SettingsModal from '@/components/SettingsModal';
-import apiClient from '@/lib/api';
+import apiClient, { errorMessage } from '@/lib/api';
 import { DocumentMetadata, ChatMessage } from '@/types';
 
-// Generate or restore session ID
-const getInitialSessionId = (): string => {
-  if (typeof window === 'undefined') return 'session_default';
-  const existing = localStorage.getItem('academic_rag_session_id');
-  if (existing) return existing;
-  const newId = `session_${Math.random().toString(36).substring(2, 9)}`;
-  localStorage.setItem('academic_rag_session_id', newId);
-  return newId;
-};
+const SESSION_KEY = 'academic_rag_session_id';
+const chatKey = (sessionId: string) => `academic_rag_chat_${sessionId}`;
+
+// Whoever knows a session id can read its documents, so it must be impossible to guess.
+function createSession(): string {
+  const id = `session_${crypto.randomUUID()}`;
+  localStorage.setItem(SESSION_KEY, id);
+  return id;
+}
+
+function loadChat(sessionId: string): ChatMessage[] {
+  try {
+    return JSON.parse(localStorage.getItem(chatKey(sessionId)) || '[]');
+  } catch {
+    return [];
+  }
+}
 
 export default function Home() {
-  const [sessionId, setSessionId] = useState<string>('session_default');
+  const [sessionId, setSessionId] = useState<string>(''); // empty until the browser has loaded it
   const [documents, setDocuments] = useState<DocumentMetadata[]>([]);
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -36,9 +44,24 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
 
   // Initialize session ID on client
-  useEffect(() => {
-    setSessionId(getInitialSessionId());
+  const activeSession = useRef('');
+  const openSession = useCallback((id: string) => {
+    activeSession.current = id;
+    setSessionId(id);
+    setMessages(loadChat(id));
   }, []);
+
+  useEffect(() => {
+    openSession(localStorage.getItem(SESSION_KEY) || createSession());
+  }, [openSession]);
+
+  // The conversation is kept in this browser only, so it survives a reload.
+  const updateMessages = (id: string, change: (messages: ChatMessage[]) => ChatMessage[]) => {
+    const next = change(loadChat(id));
+    localStorage.setItem(chatKey(id), JSON.stringify(next));
+    // The user may have started a new session while the answer was on its way.
+    if (activeSession.current === id) setMessages(next);
+  };
 
   // Check health and server readiness
   const checkHealth = useCallback(async () => {
@@ -90,15 +113,9 @@ export default function Home() {
 
   // Handle creating a new isolated session
   const handleNewSession = () => {
-    const newId = `session_${Math.random().toString(36).substring(2, 9)}`;
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('academic_rag_session_id', newId);
-    }
-    setSessionId(newId);
     setDocuments([]);
     setSelectedDocIds([]);
-    setMessages([]);
-    fetchDocuments(newId);
+    openSession(createSession());
   };
 
   // Toggle document selection for scoped queries
@@ -127,9 +144,7 @@ export default function Home() {
       setDocuments((prev) => prev.filter((d) => d.document_id !== documentId));
       setSelectedDocIds((prev) => prev.filter((id) => id !== documentId));
     } catch (err: unknown) {
-      const errorMsg = (err as { response?: { data?: { detail?: string } }; message?: string })?.response?.data?.detail 
-        || (err as Error)?.message;
-      alert(`Failed to delete document: ${errorMsg}`);
+      alert(errorMessage(err));
     }
   };
 
@@ -137,56 +152,26 @@ export default function Home() {
   const handleSendMessage = async (queryText: string) => {
     if (!queryText.trim()) return;
 
-    const userMessageId = `user_${Date.now()}`;
-    const now = new Date();
-    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const session = sessionId;
+    const time = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    // The last messages let the backend understand follow-up questions. Error messages are not part of the talk.
+    const history = messages.filter((message) => message.modelUsed !== 'error').slice(-4);
 
-    const newUserMsg: ChatMessage = {
-      id: userMessageId,
-      role: 'user',
-      content: queryText.trim(),
-      timestamp: timeStr,
-    };
-
-    setMessages((prev) => [...prev, newUserMsg]);
+    updateMessages(session, (prev) => [
+      ...prev, { id: crypto.randomUUID(), role: 'user', content: queryText.trim(), timestamp: time() },
+    ]);
     setLoadingChat(true);
 
     try {
-      const apiKeyOverride = typeof window !== 'undefined' ? localStorage.getItem('academic_rag_api_key') : null;
-      const response = await apiClient.askQuestion({
-        query: queryText.trim(),
-        sessionId,
-        documentIds: selectedDocIds,
-        apiKeyOverride,
-      });
-
-      const assistantMsg: ChatMessage = {
-        id: `assistant_${Date.now()}`,
-        role: 'assistant',
-        content: response.answer,
-        citations: response.citations || [],
-        isGrounded: response.is_grounded,
-        modelUsed: response.model_used,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-
-      setMessages((prev) => [...prev, assistantMsg]);
+      const response = await apiClient.askQuestion({ query: queryText.trim(), sessionId: session, documentIds: selectedDocIds, history });
+      updateMessages(session, (prev) => [...prev, {
+        id: crypto.randomUUID(), role: 'assistant', content: response.answer, citations: response.citations,
+        isGrounded: response.is_grounded, modelUsed: response.model_used, searchedFor: response.searched_for, timestamp: time(),
+      }]);
     } catch (err: unknown) {
-      console.error('Q&A generation failed:', err);
-      const errorDetail = (err as { response?: { data?: { detail?: string } }; message?: string })?.response?.data?.detail 
-        || (err as Error)?.message 
-        || 'Unable to retrieve answer from backend.';
-      
-      const errorMsg: ChatMessage = {
-        id: `error_${Date.now()}`,
-        role: 'assistant',
-        content: `**Error:** ${errorDetail}\n\nPlease verify that the backend server is reachable.`,
-        citations: [],
-        isGrounded: false,
-        modelUsed: 'error',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-      setMessages((prev) => [...prev, errorMsg]);
+      updateMessages(session, (prev) => [...prev, {
+        id: crypto.randomUUID(), role: 'assistant', content: `**Error:** ${errorMessage(err)}`, modelUsed: 'error', timestamp: time(),
+      }]);
     } finally {
       setLoadingChat(false);
     }
@@ -195,7 +180,7 @@ export default function Home() {
   // Clear chat history
   const handleClearChat = () => {
     if (messages.length > 0 && window.confirm('Clear all conversation messages?')) {
-      setMessages([]);
+      updateMessages(sessionId, () => []);
     }
   };
 
@@ -206,7 +191,7 @@ export default function Home() {
   };
 
   return (
-    <div className="flex flex-col min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500 selection:text-white">
+    <div className="flex flex-col h-dvh overflow-hidden bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500 selection:text-white">
       {/* Top Navigation */}
       <Navbar
         serverStatus={serverStatus}
@@ -219,7 +204,7 @@ export default function Home() {
       />
 
       {/* Main Workspace */}
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Document Sidebar */}
         <Sidebar
           documents={documents}
@@ -238,6 +223,7 @@ export default function Home() {
         <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
           <ChatArea
             messages={messages}
+            sessionId={sessionId}
             loading={loadingChat}
             onSendMessage={handleSendMessage}
             onClearChat={handleClearChat}
@@ -251,12 +237,14 @@ export default function Home() {
       </div>
 
       {/* Upload Modal */}
-      <FileUploadModal
-        isOpen={uploadModalOpen}
-        onClose={() => setUploadModalOpen(false)}
-        sessionId={sessionId}
-        onUploadSuccess={handleUploadSuccess}
-      />
+      {uploadModalOpen && ( // created anew each time, so it never shows the previous upload
+        <FileUploadModal
+          isOpen
+          onClose={() => setUploadModalOpen(false)}
+          sessionId={sessionId}
+          onUploadSuccess={handleUploadSuccess}
+        />
+      )}
 
       {/* Settings Modal */}
       <SettingsModal

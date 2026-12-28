@@ -1,24 +1,27 @@
 import logging
-from typing import List, Dict, Any, Optional
-from datetime import datetime, timezone
+import mimetypes
 import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 from app.config import settings
-from app.services.supabase_client import get_supabase_client
 from app.models.schemas import DocumentMetadata
+from app.services.supabase_client import get_supabase_client
 
 logger = logging.getLogger("academic_rag.vector_store")
 
-class SupabaseVectorStore:
-    """
-    Persistent Vector Store and Metadata Manager using Supabase PostgreSQL (pgvector)
-    and Supabase Cloud Storage.
-    Guarantees persistence across restarts and redeployments.
-    """
-    _instance: Optional["SupabaseVectorStore"] = None
+INSERT_BATCH = 50
+LINK_SECONDS = 600
 
-    def __init__(self):
-        self.bucket_name = settings.SUPABASE_STORAGE_BUCKET
+
+class StoreError(Exception):
+    """Carries a message that is safe to show to the user. The details go to the server log."""
+
+
+class SupabaseVectorStore:
+    """Documents, chunks and vectors in Supabase PostgreSQL (pgvector), files in Supabase Storage."""
+
+    _instance: Optional["SupabaseVectorStore"] = None
 
     @classmethod
     def get_instance(cls) -> "SupabaseVectorStore":
@@ -26,243 +29,107 @@ class SupabaseVectorStore:
             cls._instance = cls()
         return cls._instance
 
-    def upload_file_to_storage(self, file_bytes: bytes, filename: str, session_id: str) -> str:
-        """
-        Uploads an academic document to Supabase Storage bucket.
-        Returns the unique storage path.
-        """
+    def _run(self, message: str, work: Callable[[Any], Any]) -> Any:
         client = get_supabase_client()
         if not client:
-            raise RuntimeError("Supabase client is not configured. Please set SUPABASE_URL and SUPABASE_KEY.")
-
-        storage_path = f"{session_id}/{uuid.uuid4().hex[:8]}_{filename}"
+            raise StoreError("The database is not set up. Add SUPABASE_URL and SUPABASE_KEY on the server.")
         try:
-            # Upload with upsert=True
-            client.storage.from_(self.bucket_name).upload(
-                path=storage_path,
-                file=file_bytes,
-                file_options={"upsert": "true"}
-            )
-            logger.info(f"Uploaded file to Supabase Storage at: {storage_path}")
-            return storage_path
-        except Exception as e:
-            logger.error(f"Failed to upload file to Supabase Storage: {e}")
-            # If bucket doesn't exist, provide clear exception
-            raise RuntimeError(
-                f"Failed to upload to Supabase Storage bucket '{self.bucket_name}': {str(e)}. "
-                f"Please ensure bucket '{self.bucket_name}' exists in your Supabase project."
-            )
+            return work(client)
+        except Exception as error:
+            logger.error("%s: %s", message, error)
+            raise StoreError(message) from error
 
-    def insert_document(
-        self,
-        session_id: str,
-        filename: str,
-        file_size: int,
-        mime_type: str,
-        storage_path: str,
-        total_pages: int,
-        total_chunks: int,
+    def add_document(
+        self, session_id: str, filename: str, data: bytes, total_pages: int,
+        chunks: List[Dict[str, Any]], embeddings: List[List[float]],
     ) -> DocumentMetadata:
-        """Inserts document metadata into Supabase `documents` table."""
-        client = get_supabase_client()
-        if not client:
-            raise RuntimeError("Supabase client not configured.")
+        document_id = str(uuid.uuid4())
+        extension = Path(filename).suffix.lower()
+        # The real name stays in the table. Supabase refuses many characters in a storage path.
+        storage_path = f"{session_id}/{document_id}{extension}"
+        mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        bucket = settings.SUPABASE_STORAGE_BUCKET
 
-        doc_id = str(uuid.uuid4())
-        created_at_iso = datetime.now(timezone.utc).isoformat()
-
-        doc_data = {
-            "id": doc_id,
-            "session_id": session_id,
-            "filename": filename,
-            "file_size": file_size,
-            "mime_type": mime_type,
-            "storage_path": storage_path,
-            "total_pages": total_pages,
-            "total_chunks": total_chunks,
-            "created_at": created_at_iso,
-        }
-
-        try:
-            client.table("documents").insert(doc_data).execute()
-            logger.info(f"Document metadata inserted: {doc_id} ({filename})")
-        except Exception as e:
-            logger.error(f"Failed to insert document into Supabase: {e}")
-            raise RuntimeError(f"Database error inserting document: {str(e)}")
-
-        return DocumentMetadata(
-            document_id=doc_id,
-            filename=filename,
-            file_type=filename.split(".")[-1].lower(),
-            file_size_bytes=file_size,
-            total_pages=total_pages,
-            total_chunks=total_chunks,
-            upload_time=created_at_iso,
-            status="ready",
-            session_id=session_id,
+        self._run(
+            f"Could not store the file. Check that the bucket '{bucket}' exists in Supabase Storage.",
+            lambda db: db.storage.from_(bucket).upload(path=storage_path, file=data, file_options={"content-type": mime_type}),
         )
 
-    def insert_chunks(
-        self,
-        document_id: str,
-        session_id: str,
-        document_name: str,
-        chunks: List[Dict[str, Any]],
-        embeddings: List[List[float]],
-    ) -> int:
-        """
-        Inserts document chunks and their 768-dimensional pgvector embeddings
-        into the `document_chunks` table.
-        """
-        client = get_supabase_client()
-        if not client:
-            raise RuntimeError("Supabase client not configured.")
-
-        if len(chunks) != len(embeddings):
-            raise ValueError("Chunks count must match embeddings count")
-
-        rows = []
-        for chunk, emb in zip(chunks, embeddings):
-            rows.append({
-                "id": str(uuid.uuid4()),
-                "document_id": document_id,
-                "session_id": session_id,
-                "document_name": document_name,
-                "page_number": chunk.get("page_number", 1),
-                "chunk_index": chunk.get("chunk_index", 0),
-                "content": chunk.get("text", ""),
-                "embedding": emb,  # Supabase client serializes list of floats to pgvector format
-            })
-
-        # Batch insert in chunks of 50 to avoid payload limits
-        batch_size = 50
-        total_inserted = 0
-        for i in range(0, len(rows), batch_size):
-            batch = rows[i:i + batch_size]
-            try:
-                client.table("document_chunks").insert(batch).execute()
-                total_inserted += len(batch)
-            except Exception as e:
-                logger.error(f"Failed inserting chunk batch into Supabase pgvector: {e}")
-                raise RuntimeError(f"Database error inserting vector chunks: {str(e)}")
-
-        logger.info(f"Successfully indexed {total_inserted} chunks into pgvector for doc {document_id}")
-        return total_inserted
-
-    def similarity_search(
-        self,
-        query_embedding: List[float],
-        session_id: str,
-        document_ids: Optional[List[str]] = None,
-        top_k: int = 4,
-        threshold: float = 0.0,
-    ) -> List[Dict[str, Any]]:
-        """
-        Executes semantic cosine vector search via Supabase pgvector stored procedure `match_document_chunks`.
-        """
-        client = get_supabase_client()
-        if not client:
-            raise RuntimeError("Supabase client not configured.")
-
-        params = {
-            "query_embedding": query_embedding,
-            "match_threshold": threshold,
-            "match_count": top_k,
-            "filter_session_id": session_id,
-            "filter_document_ids": document_ids if document_ids else None,
-        }
+        def insert(db: Any) -> Dict[str, Any]:
+            row = db.table("documents").insert({
+                "id": document_id, "session_id": session_id, "filename": filename, "file_size": len(data),
+                "mime_type": mime_type, "storage_path": storage_path, "total_pages": total_pages, "total_chunks": len(chunks),
+            }).execute().data[0]
+            rows = [{
+                "document_id": document_id, "session_id": session_id, "document_name": filename,
+                "page_number": chunk["page_number"], "chunk_index": chunk["chunk_index"],
+                "content": chunk["text"], "embedding": embedding,
+            } for chunk, embedding in zip(chunks, embeddings, strict=True)]
+            for i in range(0, len(rows), INSERT_BATCH):
+                db.table("document_chunks").insert(rows[i:i + INSERT_BATCH]).execute()
+            return row
 
         try:
-            rpc_res = client.rpc("match_document_chunks", params).execute()
-            results = rpc_res.data or []
-            return results
-        except Exception as e:
-            logger.error(f"Error during pgvector similarity search RPC: {e}")
-            raise RuntimeError(f"pgvector query error: {str(e)}")
+            return _metadata(self._run("Could not save the document in the database. Try again.", insert))
+        except StoreError:
+            # Never leave a half-indexed document: it would look ready but answer only some questions.
+            try:
+                self.delete_document(document_id, session_id)
+                self._remove_file(storage_path)
+            except StoreError:
+                logger.error("Clean-up of document %s failed", document_id)
+            raise
+
+    def hybrid_search(
+        self, question: str, query_embedding: List[float], session_id: str,
+        document_ids: Optional[List[str]], top_k: int, threshold: float,
+    ) -> List[Dict[str, Any]]:
+        """Finds chunks by meaning and by words, and merges both rankings (see hybrid_search_chunks in the SQL file)."""
+        return self._run(
+            "The search failed. If this is the first start after an update, run supabase_schema.sql again.",
+            lambda db: db.rpc("hybrid_search_chunks", {
+                "query_text": question, "query_embedding": query_embedding, "match_threshold": threshold,
+                "match_count": top_k, "filter_session_id": session_id, "filter_document_ids": document_ids or None,
+            }).execute().data or [],
+        )
 
     def list_documents(self, session_id: str) -> List[DocumentMetadata]:
-        """Lists all uploaded documents for the specified session from Supabase."""
-        client = get_supabase_client()
-        if not client:
-            return []
+        rows = self._run(
+            "Could not load the documents.",
+            lambda db: db.table("documents").select("*").eq("session_id", session_id).order("created_at", desc=True).execute().data,
+        )
+        return [_metadata(row) for row in rows or []]
 
-        try:
-            res = (
-                client.table("documents")
-                .select("*")
-                .eq("session_id", session_id)
-                .order("created_at", desc=True)
-                .execute()
-            )
-            rows = res.data or []
-            docs = []
-            for r in rows:
-                docs.append(
-                    DocumentMetadata(
-                        document_id=str(r["id"]),
-                        filename=r["filename"],
-                        file_type=r["filename"].split(".")[-1].lower(),
-                        file_size_bytes=r.get("file_size", 0),
-                        total_pages=r.get("total_pages", 1),
-                        total_chunks=r.get("total_chunks", 0),
-                        upload_time=str(r.get("created_at", "")),
-                        status="ready",
-                        session_id=r.get("session_id", session_id),
-                    )
-                )
-            return docs
-        except Exception as e:
-            logger.error(f"Failed to list documents for session {session_id}: {e}")
-            return []
+    def file_url(self, document_id: str, session_id: str) -> Optional[str]:
+        def link(db: Any) -> Optional[str]:
+            rows = db.table("documents").select("storage_path").eq("id", document_id).eq("session_id", session_id).execute().data
+            if not rows:
+                return None
+            return db.storage.from_(settings.SUPABASE_STORAGE_BUCKET).create_signed_url(rows[0]["storage_path"], LINK_SECONDS)["signedURL"]
+
+        return self._run("Could not open the file.", link)
 
     def delete_document(self, document_id: str, session_id: str) -> bool:
-        """
-        Deletes document from Supabase `documents` (cascades to chunks)
-        and deletes file from Supabase Storage.
-        """
-        client = get_supabase_client()
-        if not client:
-            raise RuntimeError("Supabase client not configured.")
-
+        """Deletes the row, which also deletes its chunks, and then the file. False if there is no such document."""
+        rows = self._run(
+            "Could not delete the document.",
+            lambda db: db.table("documents").delete().eq("id", document_id).eq("session_id", session_id).execute().data,
+        )
+        if not rows:
+            return False
         try:
-            # First fetch document to find storage path
-            fetch_res = (
-                client.table("documents")
-                .select("storage_path")
-                .eq("id", document_id)
-                .eq("session_id", session_id)
-                .execute()
-            )
-            storage_path = None
-            if fetch_res.data and len(fetch_res.data) > 0:
-                storage_path = fetch_res.data[0].get("storage_path")
+            self._remove_file(rows[0]["storage_path"])
+        except StoreError:
+            pass  # the document is gone for the user; a leftover file is already in the log
+        return True
 
-            # Delete from DB (foreign key with ON DELETE CASCADE purges document_chunks)
-            client.table("documents").delete().eq("id", document_id).eq("session_id", session_id).execute()
+    def _remove_file(self, storage_path: str) -> None:
+        self._run("Could not remove the stored file.", lambda db: db.storage.from_(settings.SUPABASE_STORAGE_BUCKET).remove([storage_path]))
 
-            # Delete from Storage if path found
-            if storage_path:
-                try:
-                    client.storage.from_(self.bucket_name).remove([storage_path])
-                except Exception as st_err:
-                    logger.warning(f"Failed to remove file from Supabase storage: {st_err}")
 
-            logger.info(f"Deleted document {document_id} and purged all associated chunks.")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to delete document {document_id}: {e}")
-            raise RuntimeError(f"Database error deleting document: {str(e)}")
-
-    def get_total_documents_count(self) -> int:
-        """Returns total active documents count across database."""
-        client = get_supabase_client()
-        if not client:
-            return 0
-        try:
-            res = client.table("documents").select("id", count="exact").limit(1).execute()
-            return res.count or 0
-        except Exception:
-            return 0
-
-# Backwards compatible alias
-VectorStoreManager = SupabaseVectorStore
+def _metadata(row: Dict[str, Any]) -> DocumentMetadata:
+    return DocumentMetadata(
+        document_id=str(row["id"]), filename=row["filename"], file_type=Path(row["filename"]).suffix.lstrip(".").lower(),
+        file_size_bytes=row["file_size"], total_pages=row["total_pages"], total_chunks=row["total_chunks"],
+        upload_time=str(row["created_at"]), status="ready", session_id=row["session_id"],
+    )

@@ -4,6 +4,9 @@ from typing import List, Dict, Any
 from pathlib import Path
 import pymupdf as fitz  # PyMuPDF
 import docx  # python-docx
+import docx.table
+
+DOCX_PART_CHARS = 1800  # about one page
 
 class DocumentParsingError(Exception):
     pass
@@ -29,6 +32,8 @@ class DocumentParser:
         """
         try:
             doc = fitz.open(file_path)
+            if doc.needs_pass:
+                raise DocumentParsingError("This PDF is protected with a password. Upload an unprotected copy.")
             total_pages = len(doc)
             pages: List[Dict[str, Any]] = []
 
@@ -70,61 +75,33 @@ class DocumentParser:
     def parse_docx(cls, file_path: str) -> Dict[str, Any]:
         """
         Extract text from Word document using python-docx.
-        Segments paragraphs and tables into logical pages.
+        Segments paragraphs and tables into parts of about one page.
         """
         try:
             doc = docx.Document(file_path)
             pages: List[Dict[str, Any]] = []
-            current_page_text: List[str] = []
-            current_page_number = 1
-            approx_page_char_target = 1800  # standard academic page ~300 words (~1800 chars)
+            current: List[str] = []
 
-            # Process paragraphs
-            for para in doc.paragraphs:
-                text = para.text.strip()
-                if not text:
-                    continue
+            def finish_page() -> None:
+                text = cls.clean_text("\n\n".join(current))
+                if text:
+                    pages.append({"page_number": len(pages) + 1, "text": text, "char_count": len(text)})
+                current.clear()
 
-                # Check if paragraph contains a hard page break
-                has_page_break = any(
-                    run._r.xpath(".//w:br[@w:type='page']") for run in para.runs
-                )
-
-                current_page_text.append(text)
-
-                total_chars = sum(len(t) for t in current_page_text)
-                if has_page_break or total_chars >= approx_page_char_target:
-                    combined = cls.clean_text("\n\n".join(current_page_text))
-                    if combined:
-                        pages.append({
-                            "page_number": current_page_number,
-                            "text": combined,
-                            "char_count": len(combined)
-                        })
-                        current_page_number += 1
-                        current_page_text = []
-
-            # Process tables (academic papers often have tables)
-            for table in doc.tables:
-                table_lines = []
-                for row in table.rows:
-                    row_cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
-                    row_text = " | ".join(row_cells)
-                    if row_text:
-                        table_lines.append(row_text)
-                
-                if table_lines:
-                    current_page_text.append("\n[Table Data]:\n" + "\n".join(table_lines))
-
-            # Flush remaining text
-            if current_page_text:
-                combined = cls.clean_text("\n\n".join(current_page_text))
-                if combined:
-                    pages.append({
-                        "page_number": current_page_number,
-                        "text": combined,
-                        "char_count": len(combined)
-                    })
+            # Paragraphs and tables in the order they appear, so a table stays with the text that explains it.
+            for block in doc.iter_inner_content():
+                if isinstance(block, docx.table.Table):
+                    rows = [" | ".join(cell.text.strip().replace("\n", " ") for cell in row.cells) for row in block.rows]
+                    text, page_break = "\n".join(rows), False
+                else:
+                    text = block.text.strip()
+                    page_break = any(run._r.xpath(".//w:br[@w:type='page']") for run in block.runs)
+                if text:
+                    current.append(text)
+                # A DOCX file does not store page numbers, so these are parts of about one page each.
+                if page_break or sum(map(len, current)) >= DOCX_PART_CHARS:
+                    finish_page()
+            finish_page()
 
             if not pages:
                 raise DocumentParsingError(
@@ -150,7 +127,7 @@ class DocumentParser:
         ext = Path(file_path).suffix.lower()
         if ext == ".pdf":
             return cls.parse_pdf(file_path)
-        elif ext in [".docx", ".doc"]:
+        elif ext == ".docx":
             return cls.parse_docx(file_path)
         else:
             raise DocumentParsingError(

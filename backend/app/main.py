@@ -6,7 +6,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.models.schemas import HealthResponse
 from app.routers import documents, chat
-from app.services.vector_store import SupabaseVectorStore
 from app.services.supabase_client import check_supabase_health
 
 # Configure logging
@@ -19,7 +18,6 @@ logger = logging.getLogger("academic_rag")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Initializing Academic RAG System (Supabase pgvector + Gemini)...")
-    store = SupabaseVectorStore.get_instance()
     logger.info("Academic RAG System initialized.")
     yield
     logger.info("Academic RAG System shutting down.")
@@ -28,7 +26,7 @@ app = FastAPI(
     title=settings.PROJECT_TITLE,
     description=(
         "An intelligent question-answering framework powered by Retrieval-Augmented Generation (RAG), "
-        "backed by Supabase PostgreSQL (pgvector), Supabase Storage, and Google Gemini 2.5 Flash."
+        "backed by Supabase PostgreSQL (pgvector), Supabase Storage, and Google Gemini."
     ),
     version=settings.VERSION,
     lifespan=lifespan
@@ -38,7 +36,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,  # the app uses no cookies
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -50,7 +48,7 @@ app.include_router(documents.router, prefix="/api")
 app.include_router(chat.router, prefix="/api")
 
 @app.get("/", tags=["General"])
-async def root():
+def root():
     return {
         "title": settings.PROJECT_TITLE,
         "short_name": settings.PROJECT_SHORT_NAME,
@@ -66,6 +64,7 @@ async def root():
             "upload_document": "POST /documents/upload",
             "list_documents": "GET /documents?session_id={session_id}",
             "delete_document": "DELETE /documents/{document_id}?session_id={session_id}",
+            "open_document": "GET /documents/{document_id}/file?session_id={session_id}",
             "ask_question": "POST /chat/ask",
             "sample_questions": "GET /chat/sample-questions"
         }
@@ -73,13 +72,11 @@ async def root():
 
 @app.get("/health", response_model=HealthResponse, tags=["General"])
 @app.get("/api/health", response_model=HealthResponse, tags=["General"])
-async def health_check():
+def health_check():
     """
     Health check endpoint reporting backend readiness, Supabase connection,
     and Gemini configuration.
     """
-    vector_store = SupabaseVectorStore.get_instance()
-    total_docs = vector_store.get_total_documents_count()
     sp_health = check_supabase_health()
 
     return HealthResponse(
@@ -88,7 +85,6 @@ async def health_check():
         project_title=settings.PROJECT_TITLE,
         gemini_configured=bool(settings.GEMINI_API_KEY and settings.GEMINI_API_KEY.strip()),
         vector_db_status="connected" if sp_health.get("connected") else "unconfigured_or_offline",
-        active_documents_count=total_docs,
         supabase_configured=bool(settings.SUPABASE_URL and settings.SUPABASE_KEY),
         storage_bucket=settings.SUPABASE_STORAGE_BUCKET
     )

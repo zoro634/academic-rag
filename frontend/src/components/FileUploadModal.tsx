@@ -13,7 +13,7 @@ import {
   Layers, 
   Database 
 } from 'lucide-react';
-import apiClient from '@/lib/api';
+import apiClient, { errorMessage } from '@/lib/api';
 import { DocumentMetadata } from '@/types';
 
 interface FileUploadModalProps {
@@ -116,10 +116,7 @@ export default function FileUploadModal({
       onUploadSuccess(response.document);
     } catch (err: unknown) {
       setStatus('error');
-      const errorMsg = (err as { response?: { data?: { detail?: string } }; message?: string })?.response?.data?.detail 
-        || (err as Error)?.message 
-        || 'Upload failed. Please ensure the backend server is online.';
-      setStatusMessage(errorMsg);
+      setStatusMessage(errorMessage(err));
     }
   };
 
@@ -262,7 +259,7 @@ export default function FileUploadModal({
                   <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
                     <div className="flex items-center space-x-1.5 text-slate-400">
                       <BookOpen className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>Physical Pages</span>
+                      <span>{uploadedDoc.file_type === 'pdf' ? 'Pages' : 'Parts'}</span>
                     </div>
                     <p className="text-base font-bold font-mono text-white">{uploadedDoc.total_pages}</p>
                   </div>

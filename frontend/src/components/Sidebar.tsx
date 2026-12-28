@@ -176,7 +176,7 @@ export default function Sidebar({
                         </h4>
 
                         <div className="flex items-center space-x-2 mt-1 text-[10px] text-slate-400 font-mono">
-                          <span>{doc.total_pages} {doc.total_pages === 1 ? 'page' : 'pages'}</span>
+                          <span>{doc.total_pages} {doc.file_type === 'pdf' ? 'page' : 'part'}{doc.total_pages === 1 ? '' : 's'}</span>
                           <span>•</span>
                           <span>{doc.total_chunks} chunks</span>
                           <span>•</span>
@@ -191,7 +191,8 @@ export default function Sidebar({
                         e.stopPropagation();
                         onDeleteDoc(doc.document_id, doc.filename);
                       }}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-all flex-shrink-0 cursor-pointer"
+                      aria-label={`Delete ${doc.filename}`}
+                      className="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-all flex-shrink-0 cursor-pointer"
                       title="Delete document and vector embeddings"
                     >
                       <Trash2 className="w-3.5 h-3.5" />

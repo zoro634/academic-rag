@@ -105,7 +105,7 @@ export default function WelcomeHero({
           </div>
           <h3 className="text-sm font-semibold text-slate-200">3. Grounded Synthesis</h3>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Strict context prompting ensures zero hallucination, citing precise document names and page numbers.
+            Answers use only your documents and cite the page, so you can open the source and check it.
           </p>
         </div>
       </motion.div>

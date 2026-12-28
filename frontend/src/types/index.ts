@@ -11,6 +11,7 @@ export interface DocumentMetadata {
 }
 
 export interface Citation {
+  marker: number;
   document_id: string;
   document_name: string;
   page_number?: number | null;
@@ -27,6 +28,7 @@ export interface ChatMessage {
   citations?: Citation[];
   isGrounded?: boolean;
   modelUsed?: string;
+  searchedFor?: string | null;
 }
 
 export interface HealthResponse {
@@ -35,7 +37,6 @@ export interface HealthResponse {
   project_title: string;
   gemini_configured: boolean;
   vector_db_status: string;
-  active_documents_count: number;
   supabase_configured?: boolean;
   storage_bucket?: string;
 }
@@ -60,4 +61,5 @@ export interface ChatResponse {
   documents_queried: string[];
   is_grounded: boolean;
   model_used: string;
+  searched_for?: string | null;
 }

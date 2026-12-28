@@ -53,7 +53,7 @@ export default function SettingsModal({
       const data = await apiClient.checkHealth();
       setTestResult({
         success: true,
-        message: `Connected successfully! Version ${data.version}, Vector DB: ${data.vector_db_status}, LLM active: ${data.gemini_configured ? 'Yes' : 'Backend configured'}`,
+        message: `Connected successfully! Version ${data.version}, Vector DB: ${data.vector_db_status}, LLM active: ${data.gemini_configured ? 'Yes' : 'No, add a key'}`,
       });
     } catch (err: unknown) {
       setTestResult({

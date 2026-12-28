@@ -2,15 +2,17 @@
 
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronDown, ChevronUp, Copy, Check, FileText } from 'lucide-react';
+import { ChevronDown, ChevronUp, Copy, Check, ExternalLink, FileText } from 'lucide-react';
+import apiClient from '@/lib/api';
 import { Citation } from '@/types';
 
 interface CitationCardProps {
+  id: string;
   citation: Citation;
-  index: number;
+  sessionId: string;
 }
 
-export default function CitationCard({ citation, index }: CitationCardProps) {
+export default function CitationCard({ id, citation, sessionId }: CitationCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -23,16 +25,15 @@ export default function CitationCard({ citation, index }: CitationCardProps) {
     }
   };
 
-  const relevancePct = citation.relevance_score != null 
-    ? Math.round(citation.relevance_score * 100) 
-    : null;
+  const isPdf = citation.document_name.toLowerCase().endsWith('.pdf');
 
   return (
     <motion.div 
+      id={id}
       initial={{ opacity: 0, y: 5 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.2, delay: index * 0.05 }}
-      className="rounded-lg border border-slate-700/60 bg-slate-900/60 overflow-hidden transition-all duration-200 hover:border-indigo-500/40"
+      transition={{ duration: 0.2, delay: 0.05 }}
+      className="rounded-lg border border-slate-700/60 bg-slate-900/60 overflow-hidden transition-all duration-200 hover:border-indigo-500/40 target:border-indigo-400 scroll-mt-4"
     >
       <div 
         onClick={() => setExpanded(!expanded)}
@@ -40,7 +41,7 @@ export default function CitationCard({ citation, index }: CitationCardProps) {
       >
         <div className="flex items-center space-x-2 min-w-0">
           <span className="flex-shrink-0 w-5 h-5 rounded-full bg-indigo-950 border border-indigo-700/60 text-indigo-300 flex items-center justify-center font-mono text-[10px] font-semibold">
-            {index + 1}
+            {citation.marker}
           </span>
           <FileText className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
           <span className="font-medium text-slate-200 truncate max-w-[200px] sm:max-w-[280px]">
@@ -48,21 +49,27 @@ export default function CitationCard({ citation, index }: CitationCardProps) {
           </span>
           {citation.page_number && (
             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] border border-slate-700">
-              Page {citation.page_number}
+              {isPdf ? 'Page' : 'Part'} {citation.page_number}
             </span>
           )}
         </div>
 
         <div className="flex items-center space-x-2 flex-shrink-0 ml-2">
-          {relevancePct !== null && (
-            <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-medium ${
-              relevancePct > 80 ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' :
-              relevancePct > 60 ? 'bg-indigo-950 text-indigo-300 border border-indigo-800' :
-              'bg-slate-800 text-slate-300 border border-slate-700'
-            }`}>
-              {relevancePct}% match
+          {citation.relevance_score != null && (
+            <span className="text-[10px] font-mono text-slate-400" title="Cosine similarity between the question and this passage">
+              similarity {citation.relevance_score.toFixed(2)}
             </span>
           )}
+          <a
+            href={apiClient.sourceUrl(citation.document_id, sessionId, isPdf ? citation.page_number : null)}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-1 text-indigo-300 hover:text-white"
+          >
+            <ExternalLink className="w-3 h-3" />
+            <span>{isPdf ? 'Open page' : 'Download'}</span>
+          </a>
           {expanded ? (
             <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
           ) : (
